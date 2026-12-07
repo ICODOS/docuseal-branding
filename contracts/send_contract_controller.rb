@@ -120,10 +120,10 @@ module Mcp
             type: 'array',
             items: { type: 'string' },
             description: 'Optional: company email addresses that receive the signed PDF once everyone has ' \
-                         'signed, hidden from the signers. Leave it out for the server default: for a one-off ' \
-                         'contract the people the server names, for a reusable template nobody. A list replaces ' \
-                         'that default; [] means nobody. The account\'s own BCC setting always applies on top. ' \
-                         'The preview shows the full list.'
+                         'signed, hidden from the signers. Leave it out for the server default, which depends on ' \
+                         'the filing folder (employee contracts get a copy to the people the server names). A ' \
+                         'list replaces that default; [] means nobody. The account\'s own BCC setting always ' \
+                         'applies on top. The preview shows the full list.'
           },
           confirm: {
             type: 'boolean',
@@ -160,10 +160,13 @@ module Mcp
     MAX_VALUE_LENGTH = 2000
     MAX_FILING_NAME = 180
 
-    # Who receives a copy of the signed PDF besides the signers by default,
-    # for one-off contracts only (comma-separated). Kept on the server, not in
+    # Who receives a copy of the signed PDF besides the signers by default
+    # (comma-separated), and for which documents: those filed in or below one
+    # of these folders ('|'-separated, like ICODOS_CONTRACTS_PATH_PREFIX), or
+    # every one-off template when no folder is set. Kept on the server, not in
     # this public repository, because it names people.
     SIGNED_COPY_BCC_ENV = 'ICODOS_CONTRACTS_SIGNED_COPY_BCC'
+    SIGNED_COPY_BCC_FOLDERS_ENV = 'ICODOS_CONTRACTS_SIGNED_COPY_BCC_FOLDERS'
 
     # Addresses for the copy of the signed PDF (upstream's bcc_completed), as
     # a call or the server setting gives them. A call may name company
@@ -211,6 +214,29 @@ module Mcp
 
       def from_env(value)
         value.to_s.split(',').map(&:strip).reject(&:empty?)
+      end
+
+      def folders_from_env(value)
+        value.to_s.split('|').map { |f| f.strip.gsub(%r{\A/+|/+\z}, '') }.reject(&:empty?)
+      end
+
+      # Compared on whole folder names, as IcodosGraph.normalize_path! does:
+      # ".../01 Employee contracts old" is not inside ".../01 Employee
+      # contracts".
+      def under?(folder, prefixes)
+        segments = nfc(folder).split('/').reject(&:empty?)
+
+        prefixes.any? do |prefix|
+          wanted = nfc(prefix).split('/').reject(&:empty?)
+
+          !wanted.empty? && segments.first(wanted.length) == wanted
+        end
+      end
+
+      def nfc(text)
+        text.to_s.unicode_normalize(:nfc)
+      rescue ArgumentError, Encoding::CompatibilityError
+        text.to_s
       end
     end
 
@@ -364,7 +390,7 @@ module Mcp
       filing_folder = resolve_filing_folder!
       expire_at = parse_expire_at!(mcp_params['expire_at'])
       email_code = resolve_email_codes!(ordered)
-      @signed_copy_bcc = resolve_signed_copy_bcc!
+      @signed_copy_bcc = resolve_signed_copy_bcc!(filing_folder)
       messages = build_messages(ordered, filing_folder, expire_at)
 
       digest = PreviewToken.digest(previewed_content(ordered, filing_folder, expire_at, email_code, messages))
@@ -811,21 +837,28 @@ module Mcp
     # what upstream would have used and adds to it:
     #
     #   signed_copy_bcc in the call   exactly those, company addresses only
-    #   left out, one-off contract    ICODOS_CONTRACTS_SIGNED_COPY_BCC
-    #   left out, reusable template   nothing: time declarations stay as before
+    #   left out, filed in or below   ICODOS_CONTRACTS_SIGNED_COPY_BCC
+    #     a folder of ..._FOLDERS
+    #   left out, anything else       nothing
     #
-    # Asked for by David on 7 December 2026: employment contracts sent from
-    # here were copied to nobody in HR, and the template setting upstream
-    # offers is per template, which here means per contract.
-    def resolve_signed_copy_bcc!
+    # The folder decides, not the kind of template. Every monthly time
+    # declaration is a one-off template of its own, exactly like an
+    # employment contract; what tells them apart is where the signed copy is
+    # filed. A call that moves the filing folder moves the default with it,
+    # and the preview shows the result.
+    #
+    # Asked for by David on 7 December 2026 for employment contracts: their
+    # signed copies went to nobody beyond finance, and the template setting
+    # upstream offers is per template, which here means per contract.
+    def resolve_signed_copy_bcc!(filing_folder)
       raw = mcp_params['signed_copy_bcc']
 
       added, source =
         if raw.nil?
-          if IcodosWorkflow.reusable?(@template)
-            [[], nil]
-          else
+          if signed_copy_bcc_default_applies?(filing_folder)
             [signed_copy_bcc_default!, 'server default']
+          else
+            [[], nil]
           end
         else
           raise InvalidArguments, 'signed_copy_bcc must be a list of email addresses' unless raw.is_a?(Array)
@@ -842,6 +875,14 @@ module Mcp
       (upstream_bcc + added.map { |email| { 'email' => email, 'source' => source } }).select do |entry|
         seen[entry['email']] ? false : (seen[entry['email']] = true)
       end
+    end
+
+    def signed_copy_bcc_default_applies?(filing_folder)
+      return false if IcodosWorkflow.reusable?(@template)
+
+      folders = SignedCopyBcc.folders_from_env(ENV.fetch(SIGNED_COPY_BCC_FOLDERS_ENV, nil))
+
+      folders.empty? || SignedCopyBcc.under?(filing_folder, folders)
     end
 
     def signed_copy_bcc_default!

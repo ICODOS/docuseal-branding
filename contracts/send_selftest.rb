@@ -163,6 +163,18 @@ check 'six addresses refused', !bcc.parse((1..6).map { |i| "p#{i}@icodos.com" },
 check 'server setting may name an outside mailbox', bcc.parse(['payroll@provider.example'], nil) == [['payroll@provider.example'], []]
 check 'server setting split on commas', bcc.from_env(' a@icodos.com, ,b@icodos.com,') == %w[a@icodos.com b@icodos.com]
 check 'empty server setting', bcc.from_env(nil) == [] && bcc.from_env('  ') == []
+contracts = 'General/09 Legal Documents/10 Contracts/01 Employee contracts'
+folders = bcc.folders_from_env(" /#{contracts}/ | General/Other ||")
+check 'folders split on |, slashes trimmed', folders == [contracts, 'General/Other']
+check 'employee folder below the setting', bcc.under?("#{contracts}/Signed Contracts/000063 Jane Doe", folders)
+check 'the folder itself', bcc.under?(contracts, [contracts])
+check 'time declarations are not below it',
+      !bcc.under?('General/03 Public Financing/05 Reporting for public funded projects/03 Signed Off Time ' \
+                  'Reporting Sheets/November 2026', [contracts])
+check 'look-alike folder name is not below it', !bcc.under?("#{contracts} old/000063 Jane Doe", [contracts])
+check 'a shorter path is not below it', !bcc.under?('General/09 Legal Documents', [contracts])
+check 'decomposed accents match composed', bcc.under?("Gene\u0301ral/x", ["Gen\u00e9ral"])
+check 'no folders: nothing is below', !bcc.under?(contracts, [])
 
 puts 'email code per signer (4.2, D14)'
 

@@ -138,6 +138,31 @@ note = ctl.send(:first_signer_note, ordered, 'General/Signed Contracts/000099 Ja
 check 'note names the next signer', note.include?('Arbeitnehmer / Employee: Jane Doe, jane@example.org')
 check 'note names the filing folder', note.include?('General/Signed Contracts/000099 Jane Doe')
 check 'note does not name the first signer', !note.include?('a@icodos.com')
+check 'note names no copy recipients when there are none', !note.include?('A copy of the signed PDF')
+
+copied = C.allocate
+copied.instance_variable_set(:@signed_copy_bcc, [{ 'email' => 'finance@icodos.com', 'source' => 'account setting' },
+                                                 { 'email' => 'hr@icodos.com', 'source' => 'server default' }])
+note = copied.send(:first_signer_note, ordered, 'General/Signed Contracts/000099 Jane Doe', nil)
+check 'note names every copy recipient',
+      note.include?('A copy of the signed PDF also goes to: finance@icodos.com, hr@icodos.com')
+
+puts 'copy of the signed PDF (signed_copy_bcc)'
+
+bcc = C::SignedCopyBcc
+company = %w[icodos.com icodos.de]
+check 'plain address', bcc.address(' hr@icodos.com ') == 'hr@icodos.com'
+check 'display name form', bcc.address('Jane Doe <Jane.Doe@ICODOS.com>') == 'jane.doe@icodos.com'
+check 'not an address', bcc.address('Jane Doe').nil? && bcc.address('a@b').nil? && bcc.address('<x> <y@z.de>').nil?
+check 'company addresses accepted', bcc.parse(['a@icodos.com', 'B@icodos.de'], company) == [%w[a@icodos.com b@icodos.de], []]
+check 'outside address refused in a call', bcc.parse(['a@icodos.com', 'x@evil.example'], company)[1].length == 1
+check 'look-alike domain refused', bcc.parse(['x@icodos.com.evil.example', 'x@evil-icodos.com'], company)[1].length == 2
+check 'duplicates kept once', bcc.parse(['a@icodos.com', 'A@icodos.com'], company) == [['a@icodos.com'], []]
+check 'non-string refused', bcc.parse([{ 'email' => 'a@icodos.com' }, 7], company)[1].length == 2
+check 'six addresses refused', !bcc.parse((1..6).map { |i| "p#{i}@icodos.com" }, company)[1].empty?
+check 'server setting may name an outside mailbox', bcc.parse(['payroll@provider.example'], nil) == [['payroll@provider.example'], []]
+check 'server setting split on commas', bcc.from_env(' a@icodos.com, ,b@icodos.com,') == %w[a@icodos.com b@icodos.com]
+check 'empty server setting', bcc.from_env(nil) == [] && bcc.from_env('  ') == []
 
 puts 'email code per signer (4.2, D14)'
 

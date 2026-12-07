@@ -19,8 +19,9 @@
 #      call happens to carry.
 #
 # And the ICODOS signer, who signs first, is told in the invitation who the
-# document goes to next and where the signed copy is filed, so the one person
-# who sees the contract before the employee does can stop a wrong address.
+# document goes to next, where the signed copy is filed and who else receives
+# a copy of it, so the one person who sees the contract before the employee
+# does can stop a wrong address.
 #
 # WHY NOT upstream send_documents
 # It has no signing-order parameter and falls back to the template preference,
@@ -39,7 +40,7 @@ module Mcp
       description: 'Send a prepared contract template for signature, employer first. IRREVERSIBLE: it emails ' \
                    'the signers. Two calls. First call without confirm: returns a preview of exactly what ' \
                    'would be sent (signers in order, each signer\'s email subject and text, filing folder, ' \
-                   'expiry, email code) and a preview_token. Show ALL of it to the human, the email texts ' \
+                   'expiry, email code, who receives a copy of the signed PDF) and a preview_token. Show ALL of it to the human, the email texts ' \
                    'included. Only after they agree, call again with the identical arguments plus confirm true ' \
                    'and that preview_token. The token is valid for 15 minutes and works once; any changed ' \
                    'argument needs a new preview. Never set confirm on your own initiative. Fixed-term ' \
@@ -115,6 +116,15 @@ module Mcp
                          'the document opens; false: nobody. Leave it out for the server default (a code for ' \
                          'addresses outside the company). The preview shows the value per signer.'
           },
+          signed_copy_bcc: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional: company email addresses that receive the signed PDF once everyone has ' \
+                         'signed, hidden from the signers. Leave it out for the server default: for a one-off ' \
+                         'contract the people the server names, for a reusable template nobody. A list replaces ' \
+                         'that default; [] means nobody. The account\'s own BCC setting always applies on top. ' \
+                         'The preview shows the full list.'
+          },
           confirm: {
             type: 'boolean',
             description: 'Must be the boolean true, together with preview_token, to actually send. Anything ' \
@@ -149,6 +159,60 @@ module Mcp
     PREFILL_TYPES = %w[text number date checkbox].freeze
     MAX_VALUE_LENGTH = 2000
     MAX_FILING_NAME = 180
+
+    # Who receives a copy of the signed PDF besides the signers by default,
+    # for one-off contracts only (comma-separated). Kept on the server, not in
+    # this public repository, because it names people.
+    SIGNED_COPY_BCC_ENV = 'ICODOS_CONTRACTS_SIGNED_COPY_BCC'
+
+    # Addresses for the copy of the signed PDF (upstream's bcc_completed), as
+    # a call or the server setting gives them. A call may name company
+    # addresses only: a copy of every signed employment contract to an
+    # outside address is exactly what an instruction smuggled into a document
+    # would ask for, and the employee would never see it in the headers.
+    #
+    # Plain Ruby, no Rails: contracts/send_selftest.rb runs it offline.
+    module SignedCopyBcc
+      MAX = 5
+      DISPLAY_NAME = /\A[^<>]*<\s*([^<>\s]+)\s*>\s*\z/.freeze
+
+      module_function
+
+      # "Jane Doe <jane@icodos.com>" or "jane@icodos.com" -> "jane@icodos.com".
+      def address(entry)
+        text = entry.to_s.strip
+        text = text[DISPLAY_NAME, 1] || text
+
+        text.match?(EMAIL_RE) ? text.downcase : nil
+      end
+
+      # [addresses, problems]. domains nil: any domain (the server setting,
+      # which an administrator wrote, may name an outside mailbox).
+      def parse(entries, domains)
+        list = []
+        problems = []
+
+        Array(entries).each do |entry|
+          email = entry.is_a?(String) ? address(entry) : nil
+
+          if email.nil?
+            problems << "#{entry.to_s.strip.inspect} is not an email address"
+          elsif domains && !domains.include?(email.split('@').last)
+            problems << "#{email} is not a company address (#{domains.join(', ')})"
+          elsif !list.include?(email)
+            list << email
+          end
+        end
+
+        problems << "at most #{MAX} addresses, got #{list.length}" if list.length > MAX
+
+        [list, problems]
+      end
+
+      def from_env(value)
+        value.to_s.split(',').map(&:strip).reject(&:empty?)
+      end
+    end
 
     # The first signer is structurally the employer — the template's role order
     # decides who signs first, and for ICODOS employment documents that is
@@ -300,6 +364,7 @@ module Mcp
       filing_folder = resolve_filing_folder!
       expire_at = parse_expire_at!(mcp_params['expire_at'])
       email_code = resolve_email_codes!(ordered)
+      @signed_copy_bcc = resolve_signed_copy_bcc!
       messages = build_messages(ordered, filing_folder, expire_at)
 
       digest = PreviewToken.digest(previewed_content(ordered, filing_folder, expire_at, email_code, messages))
@@ -366,10 +431,13 @@ module Mcp
         # Carried onto the submission so the filing hook needs neither the
         # template nor any parsing of its name to know where the signed PDF
         # goes. The preview nonce makes the single use survive a Redis restart.
+        # bcc_completed is upstream's own key, read at completion: the copy of
+        # the signed PDF goes to exactly the list the preview showed.
         submissions.each do |submission|
           submission.update!(preferences: (submission.preferences || {}).merge(
             { FILING_FOLDER_KEY => filing_folder, PREVIEW_NONCE_KEY => nonce,
-              IcodosWorkflow::FILING_NAME_KEY => @filing_name }.compact
+              IcodosWorkflow::FILING_NAME_KEY => @filing_name,
+              'bcc_completed' => @signed_copy_bcc.map { |e| e['email'] }.join(', ').presence }.compact
           ))
         end
 
@@ -389,7 +457,8 @@ module Mcp
 
       Rails.logger.info("[icodos-contracts] sent submission=#{submission.id} template=#{@template.id} " \
                         "order=preserved filing=#{filing_folder.inspect} preview=#{nonce[0, 8]} " \
-                        "email_code=#{email_code.join(',')} expire_at=#{expire_at&.iso8601 || 'none'}")
+                        "email_code=#{email_code.join(',')} expire_at=#{expire_at&.iso8601 || 'none'} " \
+                        "signed_copy_bcc=#{@signed_copy_bcc.length}")
 
       render_sent(submission, filing_folder)
     end
@@ -407,6 +476,7 @@ module Mcp
         end,
         filing_folder: submission.preferences.to_h[FILING_FOLDER_KEY] || filing_folder,
         filing_name: submission.preferences.to_h[IcodosWorkflow::FILING_NAME_KEY],
+        signed_copy_bcc: submission.preferences.to_h['bcc_completed'].to_s.scan(User::EMAIL_REGEXP).presence,
         expire_at: submission.expire_at&.iso8601
       }.compact
 
@@ -474,6 +544,9 @@ module Mcp
         remaining_notified_after: ordered.first['role'],
         filing_folder: filing_folder,
         filed_as: "#{@filing_name || Icodos::FilingHookController::Filing.signed_filename_base(@template)} (signed).pdf",
+        # Hidden from the signers; each address receives DocuSeal's completion
+        # notice with the signed PDF and the audit log attached.
+        signed_copy_bcc: @signed_copy_bcc,
         expire_at: expire_at&.iso8601,
         template_default_expiry: expire_at ? nil : template_expiry_default['default_expire_at_duration'],
         emails: messages.map do |m|
@@ -504,7 +577,8 @@ module Mcp
         # Prefilled values are part of the document the signers sign, and
         # the file name of the signed copy part of where it is kept.
         'values' => @values.map { |v| v[:names] },
-        'filing_name' => @filing_name
+        'filing_name' => @filing_name,
+        'signed_copy_bcc' => @signed_copy_bcc.map { |e| e['email'] }
       }
     end
 
@@ -552,7 +626,8 @@ module Mcp
       when :mismatch
         raise InvalidArguments.new(
           'preview_token does not match these arguments: something differs from what was previewed (a signer, ' \
-          'an address, the message, the filing folder, the expiry, the email code or the template itself), or ' \
+          'an address, the message, the filing folder, the expiry, the email code, who receives a copy of the ' \
+          'signed PDF, or the template itself), or ' \
           'the token belongs to another preview or user. Nothing was sent.',
           code: 'preview_mismatch', hint: new_preview
         )
@@ -724,6 +799,77 @@ module Mcp
       %w[all off].include?(value) ? value : 'external'
     end
 
+    # Who receives a copy of the signed PDF besides the signers, as the
+    # preview shows it: [{ 'email' =>, 'source' => }], each address once.
+    #
+    # Upstream (ProcessSubmitterCompletionJob#build_bcc_addresses, 3.4.0)
+    # mails its completion notice, with the signed PDF and the audit log
+    # attached, to the submission's bcc_completed, ELSE the template's, ELSE
+    # the account's BCC setting: the first one that is set, never two of
+    # them. A list set on the submission would therefore silently drop the
+    # account's address (finance, in production). So the list starts with
+    # what upstream would have used and adds to it:
+    #
+    #   signed_copy_bcc in the call   exactly those, company addresses only
+    #   left out, one-off contract    ICODOS_CONTRACTS_SIGNED_COPY_BCC
+    #   left out, reusable template   nothing: time declarations stay as before
+    #
+    # Asked for by David on 7 December 2026: employment contracts sent from
+    # here were copied to nobody in HR, and the template setting upstream
+    # offers is per template, which here means per contract.
+    def resolve_signed_copy_bcc!
+      raw = mcp_params['signed_copy_bcc']
+
+      added, source =
+        if raw.nil?
+          if IcodosWorkflow.reusable?(@template)
+            [[], nil]
+          else
+            [signed_copy_bcc_default!, 'server default']
+          end
+        else
+          raise InvalidArguments, 'signed_copy_bcc must be a list of email addresses' unless raw.is_a?(Array)
+
+          list, problems = SignedCopyBcc.parse(raw, first_signer_domains)
+
+          raise InvalidArguments, "signed_copy_bcc: #{problems.join('; ')}. Nothing was sent." if problems.any?
+
+          [list, 'this call']
+        end
+
+      seen = {}
+
+      (upstream_bcc + added.map { |email| { 'email' => email, 'source' => source } }).select do |entry|
+        seen[entry['email']] ? false : (seen[entry['email']] = true)
+      end
+    end
+
+    def signed_copy_bcc_default!
+      list, problems = SignedCopyBcc.parse(SignedCopyBcc.from_env(ENV.fetch(SIGNED_COPY_BCC_ENV, nil)), nil)
+
+      return list if problems.empty?
+
+      raise InvalidArguments.new(
+        "the server setting #{SIGNED_COPY_BCC_ENV} is not a list of addresses (#{problems.join('; ')}). " \
+        'Nothing was sent.',
+        code: 'server_config', hint: 'An administrator must correct it on the server.'
+      )
+    end
+
+    # What upstream would use without a list on the submission: the
+    # template's setting, else the account's, scanned as upstream scans it.
+    def upstream_bcc
+      value = @template.preferences.to_h['bcc_completed'].presence
+      source = 'template setting'
+
+      unless value
+        value = AccountConfig.find_by(account_id: current_user.account_id, key: AccountConfig::BCC_EMAILS)&.value
+        source = 'account setting'
+      end
+
+      value.to_s.scan(User::EMAIL_REGEXP).map { |email| { 'email' => email.downcase, 'source' => source } }
+    end
+
     # Returns submitters ordered to match the TEMPLATE's roles. The order of the
     # incoming array is deliberately ignored: employer-first is a property of
     # the template, not of however the caller happened to list people.
@@ -845,6 +991,9 @@ module Mcp
       lines = ['**Please check before you sign.** When you have signed, this document goes to:', '']
       lines += later.empty? ? ['(nobody else; you are the only signer)'] : later
       lines += ['', "Once everyone has signed, the signed PDF is filed in SharePoint: #{plain(filing_folder)}"]
+
+      copies = Array(@signed_copy_bcc).map { |e| plain(e['email']) }
+      lines += ['', "A copy of the signed PDF also goes to: #{copies.join(', ')}"] if copies.any?
       lines += ['', "Signing closes on #{plain(expire_at.strftime('%Y-%m-%d %H:%M %Z'))}."] if expire_at
       lines += ['', 'If a name, an address or the folder is wrong, do not sign. Reply to this email instead.']
 

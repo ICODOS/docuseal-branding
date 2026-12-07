@@ -172,6 +172,11 @@ services:
       # outside the first-signer domains, the default), all, or off. The
       # preview shows the value per signer.
       - ICODOS_CONTRACTS_EMAIL_CODE=${ICODOS_CONTRACTS_EMAIL_CODE:-external}
+      # Who receives a copy of the signed PDF of a one-off contract sent by
+      # icodos_send_contract, besides the signers and the account's own BCC
+      # setting: comma-separated addresses, set in .env because it names
+      # people. Empty: nobody more. A call can replace it (signed_copy_bcc).
+      - ICODOS_CONTRACTS_SIGNED_COPY_BCC=${ICODOS_CONTRACTS_SIGNED_COPY_BCC:-}
       # icodos_send_contract refuses fixed-term employment documents; they
       # are signed on paper for now. off lifts it. See FIXED_TERM_PATTERN in
       # contracts/send_contract_controller.rb.

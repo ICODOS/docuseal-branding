@@ -45,7 +45,10 @@ module Mcp
                    'and that preview_token. The token is valid for 15 minutes and works once; any changed ' \
                    'argument needs a new preview. Never set confirm on your own initiative. Fixed-term ' \
                    'employment documents (working student, internship, thesis, fixed-term contracts, amendments ' \
-                   'that set or extend an end date) are refused for now; they are signed on paper.',
+                   'that set or extend an end date) are refused for now; they are signed on paper. The one ' \
+                   'exception is a mandatory internship (Pflichtpraktikum), which the intern\'s study, school or ' \
+                   'training regulations require: send it with mandatory_internship true. The server reads the ' \
+                   'document and refuses unless it says so itself.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -82,7 +85,19 @@ module Mcp
             type: 'boolean',
             description: 'Required. true if the document sets, extends or changes an end date of an employment ' \
                          '(fixed-term contract, working student, internship or thesis agreement, an amendment ' \
-                         'that sets or extends an end date); false otherwise. true is refused for now.'
+                         'that sets or extends an end date); false otherwise. true is refused for now, except ' \
+                         'together with mandatory_internship true.'
+          },
+          mandatory_internship: {
+            type: 'boolean',
+            description: 'Optional. true only for a mandatory internship agreement (Pflichtpraktikum): an ' \
+                         'internship the intern\'s study, school or training regulations require. It lets that ' \
+                         'agreement through the fixed-term refusal; give fixed_term true with it. Accepted only ' \
+                         'if the document\'s own text contains "Pflichtpraktikum" and "§ 22 Abs. 1 Satz 2 Nr. 1 ' \
+                         'MiLoG", and the template\'s names hold no fixed-term wording other than internship ' \
+                         '(not working student, thesis, extension). Never for a voluntary internship, a thesis ' \
+                         'agreement or a working student contract: those stay refused. The preview and the first ' \
+                         'signer\'s invitation say that the document is sent as a mandatory internship.'
           },
           expire_at: {
             type: 'string',
@@ -260,6 +275,7 @@ module Mcp
     # thesis, extensions). The second line does not trust the first.
     # "unbefristet" (permanent) is not a match.
     # ICODOS_CONTRACTS_FIXED_TERM_GUARD=off lifts it, on the server only.
+    # Mandatory internships are the one exception (MandatoryInternship below).
     FIXED_TERM_PATTERN = /
       werk\s*student | working[\s-]*student | praktik | \bintern(ship)?s?\b |
       \bthesis\b | abschlussarbeit | masterarbeit | bachelorarbeit |
@@ -270,6 +286,72 @@ module Mcp
     FIXED_TERM_REFUSAL =
       'Fixed-term employment documents (working student, internship, thesis, fixed-term contracts, amendments ' \
       'that set or extend an end date) are signed on paper for now, not through this instance. Nothing was sent.'
+
+    FIXED_TERM_HINT =
+      'The one exception is a mandatory internship (Pflichtpraktikum) required by the intern\'s study, school ' \
+      'or training regulations, whose document says so: send it with mandatory_internship true. Otherwise the ' \
+      'guard can only be lifted on the server.'
+
+    # Recorded on the submission, for the record of how it was sent.
+    MANDATORY_INTERNSHIP_KEY = 'icodos_mandatory_internship'
+
+    # In the first signer's invitation, after who signs next.
+    MANDATORY_INTERNSHIP_NOTE =
+      '**Sent as a mandatory internship (Pflichtpraktikum).** The document states that the intern\'s study, ' \
+      'school or training regulations require this internship, so it is signed here and not on paper. If the ' \
+      'internship is voluntary, do not sign; reply to this email instead.'
+
+    # The exception to the fixed-term refusal, by company decision of 19
+    # December 2026: a mandatory internship (Pflichtpraktikum), which the
+    # intern's study, school or training regulations require. The caller
+    # opts in with mandatory_internship true, and the server then reads the
+    # document that will be signed and accepts only one that says so itself,
+    # with both phrases below. Voluntary internships, thesis agreements and
+    # working student contracts stay refused.
+    #
+    # Compared without whitespace, case or compatibility forms: a PDF breaks
+    # "§ 22 Abs. / 1 Satz 2 Nr. 1 MiLoG" over two lines, word processors put
+    # a non-breaking space after the §, and some fonts set "fl" as a ligature.
+    # A citation of Nr. 2 or Nr. 3 (the voluntary internships) does not
+    # match, because "MiLoG" must follow the 1 directly.
+    #
+    # Plain Ruby, no Rails: contracts/send_selftest.rb runs it offline.
+    module MandatoryInternship
+      PHRASES = ['Pflichtpraktikum', '§ 22 Abs. 1 Satz 2 Nr. 1 MiLoG'].freeze
+
+      # The only fixed-term wording the opt-in lets through in the names:
+      # what FIXED_TERM_PATTERN matches for an internship.
+      INTERNSHIP_WORD = /\A(?:praktik|intern(?:ship)?s?)\z/i.freeze
+
+      module_function
+
+      def squash(text)
+        text.to_s.unicode_normalize(:nfkc)
+            .delete("\u00AD\u0002")
+            .gsub(/-[ \t]*\r?\n/, '')
+            .gsub(/[[:space:]]+/, '')
+            .downcase
+      end
+
+      # The phrases the text lacks; empty when it contains both.
+      def missing(text)
+        squashed = squash(text)
+
+        PHRASES.reject { |phrase| squashed.include?(squash(phrase)) }
+      end
+
+      # The first fixed-term word in a name, or nil. With except_internship,
+      # internship wording does not count, and any other word still does.
+      def fixed_term_word(text, except_internship: false)
+        text.to_s.unicode_normalize(:nfc).scan(FIXED_TERM_PATTERN) do
+          word = Regexp.last_match(0)
+
+          return word unless except_internship && word.match?(INTERNSHIP_WORD)
+        end
+
+        nil
+      end
+    end
 
     # Used for the first signer only, when neither the call, the template nor
     # the account settings provide an invitation text to add the note to.
@@ -463,6 +545,7 @@ module Mcp
           submission.update!(preferences: (submission.preferences || {}).merge(
             { FILING_FOLDER_KEY => filing_folder, PREVIEW_NONCE_KEY => nonce,
               IcodosWorkflow::FILING_NAME_KEY => @filing_name,
+              MANDATORY_INTERNSHIP_KEY => (true if @mandatory_internship),
               'bcc_completed' => @signed_copy_bcc.map { |e| e['email'] }.join(', ').presence }.compact
           ))
         end
@@ -484,7 +567,8 @@ module Mcp
       Rails.logger.info("[icodos-contracts] sent submission=#{submission.id} template=#{@template.id} " \
                         "order=preserved filing=#{filing_folder.inspect} preview=#{nonce[0, 8]} " \
                         "email_code=#{email_code.join(',')} expire_at=#{expire_at&.iso8601 || 'none'} " \
-                        "signed_copy_bcc=#{@signed_copy_bcc.length}")
+                        "signed_copy_bcc=#{@signed_copy_bcc.length}" \
+                        "#{' mandatory_internship=true' if @mandatory_internship}")
 
       render_sent(submission, filing_folder)
     end
@@ -503,6 +587,7 @@ module Mcp
         filing_folder: submission.preferences.to_h[FILING_FOLDER_KEY] || filing_folder,
         filing_name: submission.preferences.to_h[IcodosWorkflow::FILING_NAME_KEY],
         signed_copy_bcc: submission.preferences.to_h['bcc_completed'].to_s.scan(User::EMAIL_REGEXP).presence,
+        mandatory_internship: (true if submission.preferences.to_h[MANDATORY_INTERNSHIP_KEY] == true),
         expire_at: submission.expire_at&.iso8601
       }.compact
 
@@ -562,6 +647,7 @@ module Mcp
         preview: true,
         template: { id: @template.id, name: @template.name },
         documents: Array.wrap(@template.schema).map { |item| item['name'] },
+        **mandatory_internship_preview,
         signing_order: ordered.each_with_index.map do |s, i|
           { order: i + 1, role: s['role'], name: s['name'], email: s['email'], email_code: email_code[i],
             values: @values[i][:names].presence }.compact
@@ -588,10 +674,34 @@ module Mcp
       )
     end
 
+    # Shown near the top of the preview, so the requester sees it before
+    # anything else about the send; absent from every other preview.
+    def mandatory_internship_preview
+      return {} unless @mandatory_internship
+
+      {
+        mandatory_internship: {
+          sent_as: 'a mandatory internship (Pflichtpraktikum), not as a fixed-term employment contract',
+          found_in_document: MandatoryInternship::PHRASES,
+          check: 'Confirm only if the intern\'s study, school or training regulations require this internship. ' \
+                 'The first signer\'s invitation says the same.'
+        }
+      }
+    end
+
     # Everything the preview shows, nothing it does not. Template content is
     # bound too: a template edited between preview and send needs a new
     # preview, because the document itself is part of what was agreed.
+    # The mandatory internship flag is added only when set, so the digest of
+    # every other send is what it was before the flag existed.
     def previewed_content(ordered, filing_folder, expire_at, email_code, messages)
+      content = previewed_content_base(ordered, filing_folder, expire_at, email_code, messages)
+      content['mandatory_internship'] = true if @mandatory_internship
+
+      content
+    end
+
+    def previewed_content_base(ordered, filing_folder, expire_at, email_code, messages)
       {
         'template_id' => @template.id,
         'template_content' => template_fingerprint,
@@ -653,7 +763,7 @@ module Mcp
         raise InvalidArguments.new(
           'preview_token does not match these arguments: something differs from what was previewed (a signer, ' \
           'an address, the message, the filing folder, the expiry, the email code, who receives a copy of the ' \
-          'signed PDF, or the template itself), or ' \
+          'signed PDF, whether it is sent as a mandatory internship, or the template itself), or ' \
           'the token belongs to another preview or user. Nothing was sent.',
           code: 'preview_mismatch', hint: new_preview
         )
@@ -747,7 +857,13 @@ module Mcp
       )
     end
 
+    # Sets @mandatory_internship. A mandatory internship is checked against
+    # its document even with the guard lifted on the server, because the
+    # preview and the first signer's invitation then say that it is one.
+    # rubocop:disable Metrics
     def ensure_not_fixed_term!
+      @mandatory_internship = mandatory_internship!
+
       return if ENV['ICODOS_CONTRACTS_FIXED_TERM_GUARD'].to_s.strip.casecmp('off').zero?
 
       declared = mcp_params['fixed_term']
@@ -759,19 +875,31 @@ module Mcp
               'agreement, an amendment that sets or extends an end date)? Read the document to answer it.'
       end
 
-      raise InvalidArguments.new(FIXED_TERM_REFUSAL, code: 'fixed_term_refused') if declared == true
+      if declared == true && !@mandatory_internship
+        raise InvalidArguments.new(FIXED_TERM_REFUSAL, code: 'fixed_term_refused', hint: FIXED_TERM_HINT)
+      end
 
-      hit = fixed_term_hit
+      hit = fixed_term_hit(except_internship: @mandatory_internship)
 
       return unless hit
 
+      if @mandatory_internship
+        raise InvalidArguments.new(
+          "#{FIXED_TERM_REFUSAL} (mandatory_internship lets internship wording through, nothing else, and " \
+          "#{hit[:where]} contains #{hit[:match].inspect}.)",
+          code: 'fixed_term_refused',
+          hint: 'Working student contracts, thesis agreements and extensions stay on paper, also for interns.'
+        )
+      end
+
       raise InvalidArguments.new(
         "#{FIXED_TERM_REFUSAL} (The template looks fixed-term: #{hit[:where]} contains #{hit[:match].inspect}.)",
-        code: 'fixed_term_refused', hint: 'If that is wrong, the guard can only be lifted on the server.'
+        code: 'fixed_term_refused', hint: FIXED_TERM_HINT
       )
     end
+    # rubocop:enable Metrics
 
-    def fixed_term_hit
+    def fixed_term_hit(except_internship: false)
       source = @template.preferences.to_h[SOURCE_PATH_KEY].to_s
 
       corpus = [['the template name', @template.name.to_s],
@@ -780,12 +908,64 @@ module Mcp
       corpus += Array.wrap(@template.submitters).map { |item| ['a role name', item['name'].to_s] }
 
       corpus.each do |where, text|
-        match = text.unicode_normalize(:nfc).match(FIXED_TERM_PATTERN)
+        word = MandatoryInternship.fixed_term_word(text, except_internship: except_internship)
 
-        return { where: where, match: match[0] } if match
+        return { where: where, match: word } if word
       end
 
       nil
+    end
+
+    # true when the call says mandatory_internship true and the document
+    # that will be signed bears it out; false when the call leaves it out
+    # or says false. Raises otherwise. The text is read from the template's
+    # own copy of the document, the bytes the signers will see, not from
+    # SharePoint, so a draft changed after the template was made is not
+    # what is checked. The preview token binds those bytes as well.
+    # rubocop:disable Metrics
+    def mandatory_internship!
+      value = mcp_params['mandatory_internship']
+
+      return false if value.nil? || value == false
+      raise InvalidArguments, 'mandatory_internship must be the boolean true or false' unless value == true
+
+      missing = MandatoryInternship.missing(document_text)
+
+      return true if missing.empty?
+
+      Rails.logger.info("[icodos-contracts] mandatory internship refused template=#{@template.id} " \
+                        "missing=#{missing.length}")
+
+      raise InvalidArguments.new(
+        'mandatory_internship true is accepted only for a document that states it is a mandatory internship, ' \
+        "and this document does not contain #{missing.map(&:inspect).join(' or ')}. Voluntary internships, " \
+        'thesis agreements and working student contracts are signed on paper for now. Nothing was sent.',
+        code: 'fixed_term_refused',
+        hint: 'A mandatory internship agreement must say so in its text: "Pflichtpraktikum" and the citation ' \
+              '"§ 22 Abs. 1 Satz 2 Nr. 1 MiLoG". If the internship is voluntary, it is signed on paper.'
+      )
+    end
+    # rubocop:enable Metrics
+
+    # The text of every document on the template, as upstream's PDFium reads
+    # it (Pdfium::Page#text, DocuSeal 3.4.0; recheck on a version bump). A
+    # document without text, a scan for instance, reads as empty and is
+    # refused for lacking the phrases.
+    def document_text
+      @template.documents.map do |document|
+        Pdfium::Document.open_bytes(document.blob.download) do |pdf|
+          (0...pdf.page_count).map { |index| pdf.get_page(index).text.to_s }.join("\n")
+        end
+      end.join("\n")
+    rescue StandardError => e
+      Rails.logger.error("[icodos-contracts] send_contract: could not read the text of template #{@template.id} " \
+                         "(#{e.class}: #{e.message})")
+
+      raise InvalidArguments.new(
+        "the text of the document could not be read (#{e.class.name}), so it cannot be confirmed as a mandatory " \
+        'internship. Nothing was sent.',
+        code: 'fixed_term_refused'
+      )
     end
 
     # Per signer, in signing order: whether the signing page asks for a code
@@ -1031,6 +1211,7 @@ module Mcp
 
       lines = ['**Please check before you sign.** When you have signed, this document goes to:', '']
       lines += later.empty? ? ['(nobody else; you are the only signer)'] : later
+      lines += ['', MANDATORY_INTERNSHIP_NOTE] if @mandatory_internship
       lines += ['', "Once everyone has signed, the signed PDF is filed in SharePoint: #{plain(filing_folder)}"]
 
       copies = Array(@signed_copy_bcc).map { |e| plain(e['email']) }

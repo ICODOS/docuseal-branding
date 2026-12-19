@@ -118,6 +118,57 @@ end
   check "passes #{name.inspect}", !name.unicode_normalize(:nfc).match?(C::FIXED_TERM_PATTERN)
 end
 
+puts 'mandatory internship (Pflichtpraktikum)'
+
+mi = C::MandatoryInternship
+# As PDFium reads a two-column LibreOffice contract: the citation broken over
+# two lines, the English column elsewhere in the stream.
+mandatory = "Pflichtpraktikumsvertrag //\r\n(3) Es handelt sich um ein Pflichtpraktikum, das der Praktikant nach " \
+            "der Studien- und Prüfungsordnung absolvieren muss (§ 22 Abs.\r\n1 Satz 2 Nr. 1 MiLoG). Ein " \
+            "freiwilliges Praktikum vereinbaren die Parteien nicht.\r\n(3) This is a mandatory internship"
+voluntary = "Praktikumsvertrag // Internship Agreement\r\n(3) Es handelt sich um ein freiwilliges Praktikum " \
+            "(§ 22 Abs. 1 Satz 2 Nr. 3 MiLoG). Ein Pflichtpraktikum ist es nicht."
+check 'mandatory: both phrases found', mi.missing(mandatory).empty?
+check 'voluntary (Nr. 3): the citation is missing', mi.missing(voluntary) == ['§ 22 Abs. 1 Satz 2 Nr. 1 MiLoG']
+check 'neither phrase: both missing', mi.missing('Arbeitsvertrag, unbefristet').length == 2
+check 'empty text (a scan): both missing', mi.missing('').length == 2 && mi.missing(nil).length == 2
+check 'Nr. 2 does not pass for Nr. 1', !mi.missing('Pflichtpraktikum § 22 Abs. 1 Satz 2 Nr. 2 MiLoG').empty?
+check 'Nr. 12 does not pass for Nr. 1', !mi.missing('Pflichtpraktikum § 22 Abs. 1 Satz 2 Nr. 12 MiLoG').empty?
+check 'non-breaking spaces', mi.missing("Pflichtpraktikum §\u00A022\u00A0Abs.\u00A01 Satz\u00A02 Nr.\u00A01 MiLoG").empty?
+check 'fl ligature', mi.missing("P\uFB02ichtpraktikum § 22 Abs. 1 Satz 2 Nr. 1 MiLoG").empty?
+check 'hyphenated at a line end', mi.missing("Pflicht-\npraktikum § 22 Abs. 1 Satz 2 Nr. 1 MiLoG").empty?
+check 'soft hyphen', mi.missing("Pflicht\u00ADpraktikum § 22 Abs. 1 Satz 2 Nr. 1 MiLoG").empty?
+check 'case does not matter', mi.missing('PFLICHTPRAKTIKUM § 22 ABS. 1 SATZ 2 NR. 1 MILOG').empty?
+check 'decomposed umlauts elsewhere do not matter', mi.missing("Pru\u0308fung #{mandatory}").empty?
+
+word = ->(name, except) { mi.fixed_term_word(name, except_internship: except) }
+['Praktikant / Intern', 'Internship Contract, Pascal Metz', '20261219-Pascal Metz-Internship Contract-vFinal.pdf',
+ 'Pflichtpraktikumsvertrag', 'Interns 2027'].each do |name|
+  check "opt-in lets #{name.inspect[0, 40]} through", word.call(name, true).nil? && !word.call(name, false).nil?
+end
+{ 'Werkstudent / Working Student' => 'Werkstudent', 'Internship Thesis Contract' => 'Thesis',
+  'Praktikum, befristet' => 'befrist', 'Verlängerung Pflichtpraktikum' => 'Verlängerung',
+  'Intern contract extension' => 'extension', 'Fixed-term internship' => 'Fixed-term' }.each do |name, hit|
+  check "opt-in still refuses #{name.inspect[0, 34]}", word.call(name, true) == hit, word.call(name, true).inspect
+end
+check 'without opt-in: first word as before', word.call('Internship Thesis Contract', false) == 'Internship'
+check 'permanent contract: no word either way',
+      word.call('Unbefristeter Arbeitsvertrag', false).nil? && word.call('Unbefristeter Arbeitsvertrag', true).nil?
+
+noted = C.allocate
+noted.instance_variable_set(:@mandatory_internship, true)
+intern = [{ 'role' => 'Employer (ICODOS GmbH)', 'name' => 'A', 'email' => 'a@icodos.com' },
+          { 'role' => 'Praktikant / Intern', 'name' => 'Jane Doe', 'email' => 'jane@example.org' }]
+note = noted.send(:first_signer_note, intern, 'General/Signed Contracts/000099 Jane Doe', nil)
+check 'note says mandatory internship when set', note.include?('Sent as a mandatory internship (Pflichtpraktikum)')
+check 'note names the next signer before it',
+      note.index('Praktikant / Intern: Jane Doe') < note.index('mandatory internship')
+check 'note silent about it otherwise',
+      !C.allocate.send(:first_signer_note, intern, 'X/Y', nil).include?('mandatory internship')
+check 'preview block only when set',
+      C.allocate.send(:mandatory_internship_preview) == {} &&
+      noted.send(:mandatory_internship_preview)[:mandatory_internship][:found_in_document] == mi::PHRASES
+
 puts 'note to the first signer'
 
 ctl = C.allocate

@@ -90,7 +90,12 @@ module Mcp
       description: 'Create a DocuSeal template from a contract PDF already stored in the ICODOS SharePoint ' \
                    'library, with signature fields placed and signing roles assigned. The file is read ' \
                    'server-side — do not upload or paste file content. Returns the template id and an edit ' \
-                   'URL for visual confirmation before sending.',
+                   'URL for visual confirmation before sending. Fixed-term employment documents (working ' \
+                   'student, internship, thesis, fixed-term contracts, extensions) are refused when sent, so ' \
+                   'they need no template; they are signed on paper. The exception is a mandatory internship ' \
+                   '(Pflichtpraktikum) whose PDF states it, with "Pflichtpraktikum" and "§ 22 Abs. 1 Satz 2 Nr. 1 ' \
+                   'MiLoG" in its text: create its template as usual and send it with icodos_send_contract and ' \
+                   'mandatory_internship true.',
       inputSchema: {
         type: 'object',
         properties: {

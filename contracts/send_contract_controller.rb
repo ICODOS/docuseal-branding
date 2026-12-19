@@ -295,6 +295,11 @@ module Mcp
     # Recorded on the submission, for the record of how it was sent.
     MANDATORY_INTERNSHIP_KEY = 'icodos_mandatory_internship'
 
+    # Shown in the preview's email texts where the sent text has a link or
+    # an id that exists only once the submission does.
+    LINK_MARKER = '[signing link]'
+    ID_MARKER = '[set when sent]'
+
     # In the first signer's invitation, after who signs next.
     MANDATORY_INTERNSHIP_NOTE =
       '**Sent as a mandatory internship (Pflichtpraktikum).** The document states that the intern\'s study, ' \
@@ -659,19 +664,79 @@ module Mcp
         # Hidden from the signers; each address receives DocuSeal's completion
         # notice with the signed PDF and the audit log attached.
         signed_copy_bcc: @signed_copy_bcc,
-        expire_at: expire_at&.iso8601,
+        # UTC, as every other time these tools report (the send result read
+        # it back from the database in UTC while this showed the account's
+        # offset). The date as the signers read it is in the email texts.
+        expire_at: expire_at&.utc&.iso8601,
         template_default_expiry: expire_at ? nil : template_expiry_default['default_expire_at_duration'],
-        emails: messages.map do |m|
-          { to: m['email'], role: m['role'], source: m['source'],
-            subject: m['subject'] || '(DocuSeal standard subject)', body: m['body'] || '(DocuSeal standard text)' }
-        end,
+        emails: preview_emails(ordered, messages, expire_at),
         preview_token: token,
         preview_token_expires_at: expires.iso8601,
-        note: 'Nothing has been sent. Show the requester all of the above, the email texts included ({...} ' \
-              'placeholders are filled in per signer when sent). If they agree, call again with exactly the ' \
-              'same arguments plus confirm true and this preview_token, before preview_token_expires_at. ' \
-              'The token works once.'
+        note: 'Nothing has been sent. Show the requester all of the above, the email texts included. Subject and ' \
+              "body are filled in per signer as they will be sent, except the signing link, shown as #{LINK_MARKER}; " \
+              'subject_template and body_template hold the text with its {...} placeholders. If they agree, call ' \
+              'again with exactly the same arguments plus confirm true and this preview_token, before ' \
+              'preview_token_expires_at. The token works once.'
       )
+    end
+
+    # Each signer's subject and text as they will arrive, which is what a
+    # person must judge: the first real mandatory internship showed
+    # {submission.expire_at} raw, so nobody saw the date as the intern would
+    # read it. Filled in by upstream's own ReplaceEmailVariables, on a
+    # submission and signers built in memory and never saved. Links and ids
+    # exist only once the submission does, so they show as markers. The
+    # token still binds the texts with placeholders: the filled-in text
+    # follows from them and from what else the token binds. If filling in
+    # fails, the texts with placeholders are shown, as before.
+    def preview_emails(ordered, messages, expire_at)
+      filled = filled_messages(ordered, messages, expire_at)
+
+      messages.each_with_index.map do |m, i|
+        subject = filled ? filled[i]['subject'] : m['subject']
+        body = filled ? filled[i]['body'] : m['body']
+
+        { to: m['email'], role: m['role'], source: m['source'],
+          subject: subject || '(DocuSeal standard subject)', body: body || '(DocuSeal standard text)',
+          subject_template: (m['subject'] if subject != m['subject']),
+          body_template: (m['body'] if body != m['body']) }.compact
+      end
+    end
+
+    def filled_messages(ordered, messages, expire_at)
+      roles = Array.wrap(@template.submitters)
+      submission = Submission.new(account: current_user.account, template: @template, created_by_user: current_user,
+                                  template_submitters: @template.submitters,
+                                  expire_at: expire_at || default_expire_at)
+
+      messages.each_with_index.map do |m, i|
+        uuid = roles.find { |r| r['name'] == ordered[i]['role'] }.to_h['uuid']
+        submitter = submission.submitters.build(uuid: uuid, name: ordered[i]['name'], email: ordered[i]['email'])
+
+        { 'subject' => fill_placeholders(m['subject'], submitter), 'body' => fill_placeholders(m['body'], submitter) }
+      end
+    rescue StandardError => e
+      Rails.logger.warn("[icodos-contracts] send_contract: email placeholders not filled in for the preview " \
+                        "(#{e.class}: #{e.message}) template=#{@template.id}")
+
+      nil
+    end
+
+    def fill_placeholders(text, submitter)
+      return nil if text.nil?
+
+      vars = ::ReplaceEmailVariables
+      text = [vars::SUBMITTER_LINK, vars::SUBMISSION_LINK, vars::DOCUMENTS_LINKS, vars::DOCUMENTS_LINK]
+             .reduce(text) { |t, re| t.gsub(re, LINK_MARKER) }
+      text = [vars::SUBMITTER_ID, vars::SUBMITTER_SLUG, vars::SUBMISSION_ID]
+             .reduce(text) { |t, re| t.gsub(re, ID_MARKER) }
+
+      vars.call(text, submitter: submitter)
+    end
+
+    # What upstream applies when the call gives no expire_at.
+    def default_expire_at
+      Templates.build_default_expire_at(@template) if Templates.respond_to?(:build_default_expire_at)
     end
 
     # Shown near the top of the preview, so the requester sees it before
@@ -876,7 +941,8 @@ module Mcp
       end
 
       if declared == true && !@mandatory_internship
-        raise InvalidArguments.new(FIXED_TERM_REFUSAL, code: 'fixed_term_refused', hint: FIXED_TERM_HINT)
+        raise InvalidArguments.new(FIXED_TERM_REFUSAL, code: 'fixed_term_refused', hint: FIXED_TERM_HINT,
+                                                       details: { reason: 'fixed_term_declared' })
       end
 
       hit = fixed_term_hit(except_internship: @mandatory_internship)
@@ -888,13 +954,15 @@ module Mcp
           "#{FIXED_TERM_REFUSAL} (mandatory_internship lets internship wording through, nothing else, and " \
           "#{hit[:where]} contains #{hit[:match].inspect}.)",
           code: 'fixed_term_refused',
-          hint: 'Working student contracts, thesis agreements and extensions stay on paper, also for interns.'
+          hint: 'Working student contracts, thesis agreements and extensions stay on paper, also for interns.',
+          details: { reason: 'mandatory_internship_wording', where: hit[:where], word: hit[:match] }
         )
       end
 
       raise InvalidArguments.new(
         "#{FIXED_TERM_REFUSAL} (The template looks fixed-term: #{hit[:where]} contains #{hit[:match].inspect}.)",
-        code: 'fixed_term_refused', hint: FIXED_TERM_HINT
+        code: 'fixed_term_refused', hint: FIXED_TERM_HINT,
+        details: { reason: 'fixed_term_wording', where: hit[:where], word: hit[:match] }
       )
     end
     # rubocop:enable Metrics
@@ -933,16 +1001,22 @@ module Mcp
 
       return true if missing.empty?
 
+      found = MandatoryInternship::PHRASES - missing
+      quoted = ->(list) { list.map { |p| "\"#{p}\"" }.join(' and ') }
+
       Rails.logger.info("[icodos-contracts] mandatory internship refused template=#{@template.id} " \
                         "missing=#{missing.length}")
 
       raise InvalidArguments.new(
-        'mandatory_internship true is accepted only for a document that states it is a mandatory internship, ' \
-        "and this document does not contain #{missing.map(&:inspect).join(' or ')}. Voluntary internships, " \
-        'thesis agreements and working student contracts are signed on paper for now. Nothing was sent.',
+        'mandatory_internship true is accepted only for a document that states it is a mandatory internship. ' \
+        "Missing from this document's text: #{quoted.call(missing)}" \
+        "#{found.any? ? "; found: #{quoted.call(found)}" : '; neither phrase was found'}. Voluntary " \
+        'internships, thesis agreements and working student contracts are signed on paper for now. Nothing ' \
+        'was sent.',
         code: 'fixed_term_refused',
         hint: 'A mandatory internship agreement must say so in its text: "Pflichtpraktikum" and the citation ' \
-              '"§ 22 Abs. 1 Satz 2 Nr. 1 MiLoG". If the internship is voluntary, it is signed on paper.'
+              '"§ 22 Abs. 1 Satz 2 Nr. 1 MiLoG". If the internship is voluntary, it is signed on paper.',
+        details: { reason: 'mandatory_internship_phrases_missing', found: found, missing: missing }
       )
     end
     # rubocop:enable Metrics
@@ -964,7 +1038,7 @@ module Mcp
       raise InvalidArguments.new(
         "the text of the document could not be read (#{e.class.name}), so it cannot be confirmed as a mandatory " \
         'internship. Nothing was sent.',
-        code: 'fixed_term_refused'
+        code: 'fixed_term_refused', details: { reason: 'mandatory_internship_text_unreadable' }
       )
     end
 

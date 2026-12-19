@@ -69,6 +69,7 @@ services:
       - ./contracts/set_reminders_controller.rb:/app/app/controllers/mcp/icodos_set_reminders_controller.rb:ro
       - ./contracts/void_submission_controller.rb:/app/app/controllers/mcp/icodos_void_submission_controller.rb:ro
       - ./contracts/correct_signer_controller.rb:/app/app/controllers/mcp/icodos_correct_signer_controller.rb:ro
+      - ./contracts/get_template_controller.rb:/app/app/controllers/mcp/icodos_get_template_controller.rb:ro
       # BOTH halves of the certificate are needed. The private key signs the
       # client assertion; the certificate supplies the SHA-1 thumbprint Entra
       # uses to identify which uploaded credential signed it (the x5t header).

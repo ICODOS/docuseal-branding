@@ -38,7 +38,10 @@ module IcodosContracts
     'icodos_get_submission' => 'Mcp::IcodosGetSubmissionController',
     'icodos_set_reminders' => 'Mcp::IcodosSetRemindersController',
     'icodos_void_submission' => 'Mcp::IcodosVoidSubmissionController',
-    'icodos_correct_signer' => 'Mcp::IcodosCorrectSignerController'
+    'icodos_correct_signer' => 'Mcp::IcodosCorrectSignerController',
+    # Read: one template in full, or templates by name, before a send
+    # (December 2026, after the first mandatory internship).
+    'icodos_get_template' => 'Mcp::IcodosGetTemplateController'
   }.freeze
 
   # THE TOOL POLICY (finding T1): which upstream tools agents may use here.
@@ -257,22 +260,26 @@ end
 # general to the most specific, because Rails tries the last declared first.
 module IcodosToolErrors
   class ToolError < StandardError
-    attr_reader :code, :retryable, :hint
+    attr_reader :code, :retryable, :hint, :details
 
-    def initialize(message = nil, code: 'invalid_arguments', retryable: false, hint: nil)
+    # details: an optional object of machine-readable facts behind the
+    # message (a sub-reason, what was found and what is missing), for an
+    # agent that must act on them rather than parse the sentence.
+    def initialize(message = nil, code: 'invalid_arguments', retryable: false, hint: nil, details: nil)
       super(message)
       @code = code
       @retryable = retryable
       @hint = hint
+      @details = details
     end
   end
 
   # Graph statuses that say "later", not "never".
   RETRYABLE_GRAPH_STATUSES = [408, 423, 429, 500, 502, 503, 504].freeze
 
-  def self.payload(code, message, retryable:, hint: nil, done: 'nothing', request_id: nil)
-    { error: code, message: message.to_s, retryable: retryable, hint: hint, done: done,
-      request_id: request_id }.compact
+  def self.payload(code, message, retryable:, hint: nil, done: 'nothing', request_id: nil, details: nil)
+    { error: code, message: message.to_s, retryable: retryable, hint: hint, details: details.presence,
+      done: done, request_id: request_id }.compact
   end
 
   def self.included(base)
@@ -301,17 +308,19 @@ module IcodosToolErrors
     @icodos_done || 'nothing'
   end
 
-  def icodos_error(code, message, retryable:, hint: nil)
+  def icodos_error(code, message, retryable:, hint: nil, details: nil)
     Rails.logger.info("[icodos-contracts] #{icodos_tool_name} error=#{code} retryable=#{retryable} " \
-                      "done=#{icodos_done == 'nothing' ? 'nothing' : 'something'} user_id=#{current_user&.id}")
+                      "done=#{icodos_done == 'nothing' ? 'nothing' : 'something'} user_id=#{current_user&.id}" \
+                      "#{details.is_a?(Hash) && details[:reason] ? " reason=#{details[:reason]}" : ''}")
 
     render_result(content: [{ type: 'text', text: IcodosToolErrors.payload(
-      code, message, retryable: retryable, hint: hint, done: icodos_done, request_id: request.request_id
+      code, message, retryable: retryable, hint: hint, done: icodos_done, request_id: request.request_id,
+                     details: details
     ).to_json }], isError: true)
   end
 
   def icodos_tool_error(error)
-    icodos_error(error.code, error.message, retryable: error.retryable, hint: error.hint)
+    icodos_error(error.code, error.message, retryable: error.retryable, hint: error.hint, details: error.details)
   end
 
   def icodos_not_found(_error)

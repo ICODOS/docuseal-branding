@@ -27,7 +27,7 @@ Branding overlay for our self-hosted [DocuSeal](https://github.com/docusealco/do
 | `mcp/oauth_controller.rb` | Phase D — `/oauth/authorize` and the consent screen |
 | `mcp/oauth_consent.html.erb` | Phase D — the consent page (self-contained, no app layout) |
 | `mcp/zz_mcp_oauth.rb` | Phase D — initializer: routes, log filtering, boot diagnostics, the `/mcp` hook |
-| `contracts/*` | Phase E and Phase 5 — SharePoint contract filing and the work after a send: the seven ICODOS MCP tools, the `/icodos/hooks/filing` hook, the Graph client and its checks, the template lifecycle, document retention and the weekly digest (`icodos_workflow.rb`) |
+| `contracts/*` | Phase E and Phase 5 — SharePoint contract filing and the work after a send: the eight ICODOS MCP tools, the `/icodos/hooks/filing` hook, the Graph client and its checks, the template lifecycle, document retention and the weekly digest (`icodos_workflow.rb`) |
 | `contracts/zz_icodos_timestamp.rb` | Timestamp guard: with a timestamp server set, every configured server is tried, a token is verified before it is embedded, and a document is never signed with a broken timestamp (see below) |
 | `reveal/*` | SSO API key reveal: re-authenticate with Microsoft instead of typing a password nobody has |
 | `reminders/*` | Signature reminders, which DocuSeal ships only in Pro: scheduler, sweep, mailer, settings page |
@@ -315,6 +315,7 @@ Same overlay pattern as Phase D: bind-mounted files, no image rebuild, no new ge
 | `icodos_set_reminders` | Pause, resume, or send one reminder now, through the reminder engine. Preview and `preview_token` first, like the send |
 | `icodos_void_submission` | Voids (archives) a document still out for signature: links stop working, reminders stop, nothing is filed. Preview first. Never a signed one |
 | `icodos_correct_signer` | Corrects a signer's address or name before they sign; an invited signer's old link is revoked and the invitation sent again. Preview first |
+| `icodos_get_template` | Read only: one template in full before a send (origin: create tool, copy or other; whether the send tool accepts it and why not; folders, source file, roles, page count, `edit_url`, every field's role, page and position; latest submissions), or templates by name with their origin. What upstream's `load_template` and `search_templates` leave out, without overriding them |
 
 Both inherit `Mcp::McpBaseController`, so authentication, the archived-user check and the Phase D OAuth hook apply exactly as they do to the upstream tools. Archiving a DocuSeal user still revokes access.
 
@@ -323,7 +324,7 @@ Both inherit `Mcp::McpBaseController`, so authentication, the archived-user chec
 | Tool | Offered |
 |---|---|
 | `search_templates`, `load_template`, `search_documents` | yes, read only, upstream |
-| the seven `icodos_*` tools above | yes |
+| the eight `icodos_*` tools above | yes |
 | `send_documents`, `create_template` | **no**, refused since 25 November 2026 |
 | any tool a later upstream version adds | **no**, until it is reviewed and named in `ICODOS_MCP_UPSTREAM_TOOLS` |
 
@@ -340,7 +341,7 @@ Every failure of an ICODOS tool is a tool error (`isError: true`) whose text is 
  "hint": "Make a new preview and show it to the requester.", "done": "nothing", "request_id": "..."}
 ```
 
-`retryable` is true only when the same call may simply be repeated later. `done` says what had already happened: `nothing`, or a sentence naming what now exists and must not be created or sent again. `request_id` matches the log and the audit record. The codes:
+`details`, when present, holds the machine-readable facts behind the message, for an agent that must act on them: for `fixed_term_refused` a `reason` (`fixed_term_declared`, `fixed_term_wording` or `mandatory_internship_wording` with `where` and `word`, `mandatory_internship_phrases_missing` with `found` and `missing`, `mandatory_internship_text_unreadable`). `retryable` is true only when the same call may simply be repeated later. `done` says what had already happened: `nothing`, or a sentence naming what now exists and must not be created or sent again. `request_id` matches the log and the audit record. The codes:
 
 | Code | Meaning | Retryable |
 |---|---|---|
@@ -463,7 +464,7 @@ ruby contracts/send_selftest.rb
 
 - **Sending is a separate tool from preparing**, so a contract can never be sent as a side effect of building one.
 - **A confirmation is bound to its preview.** The preview returns a `preview_token`: an HMAC over the user and a digest of everything the preview showed (the template and its content, signers in order, each signer's email subject and text, filing folder, expiry, email code). `confirm: true` sends only with that token and the same arguments, within 15 minutes, once; the nonce is recorded in Redis before anything is sent and on the submission afterwards. A changed address, message or folder, a template edited in between, or another user's token is refused and nothing is sent; a second use sends nothing again and answers with the send already made (`"replayed": true`). Before 26 November 2026 the first call could carry `confirm: true` with arguments nobody had seen; before 25 November `confirm` was a Rails boolean cast, under which `"False"`, `"no"` and `2` all sent.
-- **The preview shows the email text per signer.** With a `message` in the call that text; otherwise the template's and then the account's invitation text, exactly as `SubmitterMailer` would choose it. `{...}` placeholders are filled in per signer when sent.
+- **The preview shows the email text per signer, as it will arrive.** With a `message` in the call that text; otherwise the template's and then the account's invitation text, exactly as `SubmitterMailer` would choose it. Since 19 December 2026 the placeholders are filled in for each signer by upstream's own `ReplaceEmailVariables`, on a submission and signers built in memory and never saved, so the requester sees the expiry date as the signer will read it; links and ids, which exist only once the submission does, show as `[signing link]` and `[set when sent]`. `subject_template` and `body_template` keep the text with its placeholders, which is what the token binds. Before, `{submission.expire_at}` and the names showed raw. Times in the preview and the send result are UTC, as everywhere in these tools; the preview used to show `expire_at` with the account's offset.
 - **The first signer's invitation names who signs next and where the signed copy is filed.** The ICODOS signer is the only person who sees the document before the other party is contacted, so their invitation ends with the next signers (role, name, address), the filing folder and the expiry, and asks them not to sign if any of it is wrong. Caller-supplied values are inserted as plain text: no links, emphasis, HTML or `{variables}`.
 - **`expire_at` takes effect.** It is passed where upstream reads it (the submission attributes); until 26 November 2026 it was echoed by the preview and dropped, and the account's invitation text "Could you sign by {submission.expire_at}?" went out with a blank date. A date alone means the end of that day in the account's time zone; less than an hour ahead is refused.
 - **Email code before signing.** Upstream's `require_email_2fa`, per signer. By default (`ICODOS_CONTRACTS_EMAIL_CODE=external`) signers outside the first-signer domains get it, which are the employees' private addresses; staff mailboxes already sit behind Microsoft sign-in. `all` and `off` are the alternatives; a call can say `require_email_code: true` (everyone) or `false` (nobody), and the preview shows the value per signer.

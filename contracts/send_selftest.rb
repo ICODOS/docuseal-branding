@@ -27,11 +27,12 @@ module IcodosToolErrors
   class ToolError < StandardError
     attr_reader :code
 
-    def initialize(message = nil, code: 'invalid_arguments', retryable: false, hint: nil)
+    def initialize(message = nil, code: 'invalid_arguments', retryable: false, hint: nil, details: nil)
       super(message)
       @code = code
       @retryable = retryable
       @hint = hint
+      @details = details
     end
   end
 
